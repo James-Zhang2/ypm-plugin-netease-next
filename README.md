@@ -15,13 +15,13 @@
 1. 打开 YesPlayMusic → **设置 → 插件 → 安装插件**，粘贴：
 
    ```
-   github.com/James-Zhang2/ypm-plugin-netease
+   github.com/James-Zhang2/ypm-plugin-netease-next
    ```
 
 2. 安装前应用会列出插件要的权限和提供的功能，确认后点「安装」。
 3. 右键左下角头像（或在 **设置 → 插件 → 音乐来源** 里）切换到「网易云音乐」。
 
-也可以下载 [Release](https://github.com/James-Zhang2/ypm-plugin-netease/releases) 里的 zip，解压后用「从本地文件夹安装…」。
+也可以下载 [Release](https://github.com/James-Zhang2/ypm-plugin-netease-next/releases) 里的 zip，解压后用「从本地文件夹安装…」。
 
 需要 YesPlayMusic 3.0.0 或更新的版本。
 
@@ -85,7 +85,7 @@
 - **真实接口只读冒烟**：通过网易云真实接口验证了搜索、首页、YRC 与翻译、`lookupLyrics`、歌手、评论、各档音质、榜单和游客匿名注册；其中四首真实歌曲的 YRC 逐词时间轴按完整性和时间单调规则逐条检查，全部词级行通过。这里验证的是插件返回的数据，不代表官方预编译客户端会渲染逐字高亮。
 - **没有逐项在真实账号上实测**：会改动账号的操作——红心、收藏、关注歌手、创建 / 重命名 / 删除 / 排序歌单、加歌删歌、发评论、回复、点赞、心动模式获取歌曲、不喜欢、听歌记录上报。这些目前由模拟宿主的自动化用例验证。
 
-遇到问题欢迎提 [issue](https://github.com/James-Zhang2/ypm-plugin-netease/issues)。
+遇到问题欢迎提 [issue](https://github.com/James-Zhang2/ypm-plugin-netease-next/issues)。
 
 ## 开发
 

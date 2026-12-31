@@ -15,13 +15,13 @@ This is not an official plugin. It is not affiliated with NetEase or with the Ye
 1. In YesPlayMusic open **Settings → Plugins → Install plugin** and paste:
 
    ```
-   github.com/James-Zhang2/ypm-plugin-netease
+   github.com/James-Zhang2/ypm-plugin-netease-next
    ```
 
 2. The app lists the permissions and features the plugin asks for; confirm to install.
 3. Right-click your avatar in the bottom-left corner (or use **Settings → Plugins → Music source**) and switch to "网易云音乐".
 
-You can also download the zip from [Releases](https://github.com/James-Zhang2/ypm-plugin-netease/releases), unpack it and use "Install from local folder…".
+You can also download the zip from [Releases](https://github.com/James-Zhang2/ypm-plugin-netease-next/releases), unpack it and use "Install from local folder…".
 
 Requires YesPlayMusic 3.0.0 or later.
 
@@ -85,7 +85,7 @@ The plugin starts no local programs and does not read or write files outside its
 - **Live read-only smoke tests**: real NetEase endpoints were checked for search, home, YRC and translations, `lookupLyrics`, artist pages, comments, every stream tier, charts and anonymous guest registration. For four real songs, every word-timed YRC line passed the completeness and monotonic-timing checks. These tests verify the data returned by the plugin, not whether an official prebuilt client renders per-word highlighting.
 - **Not individually tested on a real account**: operations that change the account — liking songs, saving albums or playlists, following artists, creating / renaming / deleting / reordering playlists, adding or removing songs, posting/reply/liking comments, fetching Heart Mode tracks, dislike and play reporting. These are currently covered by automated tests against a simulated host.
 
-Please open an [issue](https://github.com/James-Zhang2/ypm-plugin-netease/issues) if something does not work.
+Please open an [issue](https://github.com/James-Zhang2/ypm-plugin-netease-next/issues) if something does not work.
 
 ## Development
 

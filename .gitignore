@@ -1,0 +1,9 @@
+# 测试脚本的本地状态（随机设备号），不要提交
+test/.storage.json
+
+# 打包产物
+*.zip
+
+node_modules/
+.DS_Store
+Thumbs.db

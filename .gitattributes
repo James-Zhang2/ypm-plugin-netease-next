@@ -1,0 +1,9 @@
+* text=auto eol=lf
+*.png binary
+
+# 下面这些只在开发时用，不进 GitHub 的源码包（应用从仓库或 Release 安装时拿到的就是源码包），
+# 这样装到用户插件目录里的只有插件本身。
+/test export-ignore
+/tools export-ignore
+/.gitattributes export-ignore
+/.gitignore export-ignore

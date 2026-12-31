@@ -1,0 +1,73 @@
+{
+  "id": "netease",
+  "name": "网易云音乐",
+  "version": "0.3.0",
+  "author": "James-Zhang2",
+  "description": "网易云音乐音乐源：扫码登录，播放你的歌单、每日推荐和私人 FM。非官方插件，由 Claude Code 生成。",
+  "minAppVersion": "3.0.0",
+  "main": "index.js",
+  "icon": "icon.png",
+  "playback": "stream",
+  "permissions": {
+    "network": [
+      "interface.music.163.com"
+    ]
+  },
+  "settings": [
+    {
+      "key": "cookie",
+      "label": "Cookie（可选）",
+      "type": "password",
+      "help": "扫码登录被风控拦下时用：在浏览器登录 music.163.com，把 Cookie 里 MUSIC_U 的值（或整段 Cookie）粘贴到这里，再点一次登录。填了就优先用它。",
+      "link": "https://music.163.com/"
+    },
+    {
+      "key": "losslessLevel",
+      "label": "无损音质档位",
+      "type": "select",
+      "default": "lossless",
+      "help": "选择「无损」音质时使用的档位。不同歌曲支持的档位不同，超出可用范围时由网易云返回实际可用的音质。",
+      "options": [
+        {
+          "value": "lossless",
+          "label": "SQ 无损"
+        },
+        {
+          "value": "hires",
+          "label": "Hi-Res"
+        },
+        {
+          "value": "jyeffect",
+          "label": "高清臻音"
+        },
+        {
+          "value": "sky",
+          "label": "沉浸环绕声"
+        },
+        {
+          "value": "jymaster",
+          "label": "超清母带"
+        }
+      ]
+    }
+  ],
+  "navigation": [
+    {
+      "builtin": "home"
+    },
+    {
+      "builtin": "liked"
+    },
+    {
+      "builtin": "savedAlbums"
+    },
+    {
+      "title": "排行榜",
+      "page": "charts"
+    },
+    {
+      "title": "音乐云盘",
+      "page": "cloud"
+    }
+  ]
+}

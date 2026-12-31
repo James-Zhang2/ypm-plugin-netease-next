@@ -8,6 +8,8 @@ A **third-party** NetEase Cloud Music (网易云音乐) source plugin for [YesPl
 
 This is not an official plugin. It is not affiliated with NetEase or with the YesPlayMusic author.
 
+> **⚠️ Word-by-word lyrics require a custom YesPlayMusic build**: v0.3.0 can return NetEase YRC word-level timelines and merge translations, but **rendering the per-word highlight depends on client support**. The official prebuilt clients do not include this renderer. To see the word-by-word effect, build YesPlayMusic yourself with word-level timeline support. Ordinary builds can still display line-level lyrics and translations; this does not mean the plugin is inactive.
+
 ## Install
 
 1. In YesPlayMusic open **Settings → Plugins → Install plugin** and paste:
@@ -34,16 +36,31 @@ The sign-in state is stored only on your machine, in the plugin's data folder (`
 ## Features
 
 - **Home**: Daily Mix, Personal FM, recommended playlists, new songs, new albums, charts
-- **Discover**: playlists by category, all charts
+- **Discover**: 16 categories, with Hot / New / Curated playlist filters; official charts are shown separately from other charts
+- **Cloud drive**: a sidebar entry for browsing songs stored in your NetEase cloud drive
 - **Search**: songs, albums, artists, playlists, suggestions and trending searches
-- **Library**: liked songs, saved albums, your own and saved playlists, recently played
-- **Playlists**: create, rename, delete, add and remove songs, save other people's playlists
+- **Library**: liked songs, saved albums, your own and saved playlists, recently played, and followed artists (YesPlayMusic 3.2.0)
+- **Playlists**: create, rename, delete, add, remove and drag-reorder songs, save other people's playlists
 - **Album and artist pages**: save albums, follow artists, an artist's top songs, albums and similar artists
-- **Playback**: standard / high / lossless quality, lyrics with translations (including YRC word-by-word lyrics), similar songs, "dislike" for Personal FM
+- **Playback**: standard / high / lossless quality, with SQ, Hi-Res, 高清臻音, 沉浸环绕声 and 超清母带 options for lossless; line-level lyrics, YRC word-by-word lyrics and translations; similar-song radio, Heart Mode and "dislike"
 - **Comments**: hot and latest comments, post, reply, like
 - **Profile**: level, following and follower counts, total plays, most played this week
 - Reports plays to your NetEase listening history
 - UI strings in Simplified Chinese, Traditional Chinese and English
+
+## What changed in v0.3.0
+
+Compared with the original v0.1.0 ([limnea/ypm-plugin-netease](https://github.com/limnea/ypm-plugin-netease)):
+
+- **YRC word-by-word lyrics and translations**: `lyrics` now uses the lyric v1 API and parses YRC into `lines[].words` with per-word timings. It merges `ytlrc` / `tlyric` translations into the matching word-timed lines and never mixes romanization into translations. Zero/negative durations, blank words, combining characters and overlaps are normalized so word timings are strictly monotonic and non-overlapping. The lyrics cache is versioned and invalidated on upgrade; when the serialized result approaches the host limit, optional word details are omitted and the plugin falls back to line-level lyrics. **Showing the word-by-word highlight requires a custom YesPlayMusic build with word-level timeline support; see the note above.**
+- **Independent lyric matching**: adds `lookupLyrics`, the independent lyrics provider used by YesPlayMusic 3.2.0 for other sources. Candidates are scored by title, primary artist, album and duration. A mismatched artist, a duration difference over 10 seconds, or an ambiguous match returns nothing: the plugin prefers no lyrics to wrong lyrics.
+- **Higher lossless tiers**: a new "lossless level" plugin setting offers SQ Lossless (default), Hi-Res, 高清臻音, 沉浸环绕声 and 超清母带; if a track cannot provide the chosen tier, NetEase's available quality is used. Standard and high request MP3, while lossless and high-resolution tiers request FLAC. Tracks that only return a VIP preview clip are treated as unplayable instead of playing for thirty seconds.
+- **Track menu and radio**: the track context menu adds **similar-song radio**, **Heart Mode** and **copy NetEase link**. Similar-song radio continues from the previous batch and removes repeats. "Dislike" now distinguishes Personal FM from daily recommendations and other feeds, using the recommendation dislike endpoint with a fallback to the FM dislike endpoint.
+- **New views and filters**: **Cloud drive** is added to the sidebar and handles both historical shapes of cloud-drive entries. Discover switches between Hot, New and Curated playlists, with category names localized in all three languages. Charts split into official charts with track previews and a grid of more charts.
+- **Smoother library and playlists**: Liked songs first fetches only ordered IDs and added times, then lazy-loads missing track details for the current page. This cuts paging requests significantly and handles concurrent loads, account switches and cache invalidation after writes. Artist pages fetch the first album page first and append further pages on demand, up to 200 albums. The YesPlayMusic 3.2.0 library Artists tab is supported through the new `followedArtists`. Playlist drag-reordering is implemented as `movePlaylistTrack`, with position validation, reordering and cache refresh.
+- **More reliable sign-in, guest identity and networking**: a pasted cookie may be a bare `MUSIC_U` value, including values padded with `=`. An invalid or expired pasted cookie now shows a notice and falls back to QR sign-in. Expired QR codes are replaced automatically, brief network glitches are tolerated, and cancelling then reopening sign-in cannot leave two pollers competing for the QR code. When signed out, a separate anonymous credential is acquired on demand for guest requests, avoiding device IDs that make anonymous registration fail. Only retryable failures are retried once with backoff: network exceptions, NetEase `-601` and HTTP 5xx. Expired sign-in, timeouts and cancellation are never retried.
+- **Connection check and play reporting**: the new side-effect-free `testConnection` validates a pasted cookie, the saved cookie, or basic reachability of NetEase without replacing the active sign-in state. Play reporting is now `playEnded`: it reports actual listening milliseconds when a play ends, is skipped or is stopped, only for signed-in NetEase tracks played for at least 15 seconds. The old `played` export is gone to avoid double-counting.
+- **Comment and metadata details**: deep paging of latest comments now uses the last comment's timestamp from the previous page as a bounded cursor, reducing duplicates and gaps. Covers and avatars include multiple sizes and reject invalid placeholder images. Album dates use Beijing time, invalid artist/album IDs that NetEase encodes as `0` become empty strings, and artist pages distinguish EPs from singles by track count.
 
 ## Permissions
 
@@ -56,16 +73,17 @@ The plugin starts no local programs and does not read or write files outside its
 ## Known limitations
 
 - **Nothing is unlocked.** Songs without a licence (greyed out) and paid digital albums cannot be played; VIP songs need a VIP account. Songs that only offer a preview clip are marked as unavailable.
+- **Installing the plugin alone does not give you the word-by-word highlight.** The plugin already supplies YRC data and translations, but you must build YesPlayMusic yourself with word-level timeline rendering support; ordinary builds only show line-level lyrics.
 - The artist-albums API is slow; artists with many albums take a few seconds, and at most 200 albums are shown.
-- Reordering playlist tracks (`movePlaylistTrack`) and podcasts are not implemented.
+- Podcasts are not implemented.
 - This is not a public API. NetEase can change it or tighten its risk control at any time, which may break the plugin.
 
 ## Testing
 
-Tested on YesPlayMusic 3.0.0 (Windows) with a real NetEase account:
-
-- **Tested**: QR sign-in, account info, playlist list and playlist pages, liked songs (full paging), saved albums, album page, artist page, recently played, profile, home (including Daily Mix), Personal FM, stream URLs at all three qualities, lyrics (including YRC word-by-word lyrics), comment lists, search, trending searches, suggestions, charts.
-- **Implemented from the API reference but not verified one by one**: anything that changes your account — liking songs, saving albums, following artists, saving playlists, creating / renaming / deleting playlists, adding and removing songs, posting and liking comments, FM dislike, play reporting.
+- The original baseline was tested on YesPlayMusic 3.0.0 (Windows) with a real NetEase account: QR sign-in, account info, playlists, liked songs, saved albums, album and artist pages, recently played, profile, home, Personal FM, all three quality tiers, lyrics, comments, search, trending searches, suggestions and charts.
+- **v0.3.0 automated verification**: a Node harness simulating the YesPlayMusic host ran 60 checks, with two consecutive runs reporting `60 passed, 0 failed`. It covers the manifest and three locales, YRC parsing and translation merging, cache fallback, `lookupLyrics`, lossless tiers, anonymous guest credentials, sign-in polling, retry boundaries, liked-song lazy loading and cache consistency, artist paging, cloud drive, charts/Discover, playlist reordering, connection checking, the track menu, Heart Mode, dislike, play-end reporting and comment cursors.
+- **Live read-only smoke tests**: real NetEase endpoints were checked for search, home, YRC and translations, `lookupLyrics`, artist pages, comments, every stream tier, charts and anonymous guest registration. For four real songs, every word-timed YRC line passed the completeness and monotonic-timing checks. These tests verify the data returned by the plugin, not whether an official prebuilt client renders per-word highlighting.
+- **Not individually tested on a real account**: operations that change the account — liking songs, saving albums or playlists, following artists, creating / renaming / deleting / reordering playlists, adding or removing songs, posting/reply/liking comments, fetching Heart Mode tracks, dislike and play reporting. These are currently covered by automated tests against a simulated host.
 
 Please open an [issue](https://github.com/James-Zhang2/ypm-plugin-netease/issues) if something does not work.
 

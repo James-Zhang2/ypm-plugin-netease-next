@@ -15,6 +15,8 @@ const UA =
   "Mozilla/5.0 (Windows NT 10.0; WOW64) AppleWebKit/537.36 (KHTML, like Gecko) " +
   "Safari/537.36 Chrome/91.0.4472.164 NeteaseMusicDesktop/3.1.17.204416";
 const APPVER = "3.1.17.204416";
+// 与 APPVER 对应的固定构建时间戳（贴近真实 PC 客户端指纹，避免每次请求随当前时间漂移）。
+const BUILDVER = "1732524312";
 const PAGE = 50;
 const LIKED_PAGE = 500;
 const TIMEOUT = 20000;
@@ -22,7 +24,32 @@ const RETRY_DELAY = 300;
 const COMMENT_CURSOR_LIMIT = 200;
 const ANON_TTL = 24 * 3600 * 1000;
 const ANON_RETRY_DELAY = 5 * 60 * 1000;
-const LYRICS_CACHE_VERSION = "yrc-v3";
+const TOKEN_REFRESH_INTERVAL = 7 * 24 * 3600 * 1000;
+const LYRICS_CACHE_VERSION = "yrc-v4";
+const REAL_IP_PREFIXES = ["116.25", "218.17", "113.88", "121.14", "119.137", "58.60", "124.127", "223.73", "116.228", "180.168"];
+let sessionRealIp = "";
+
+function isValidIpv4(ip) {
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(String(ip || "").trim());
+  if (!m) return false;
+  return [1, 2, 3, 4].every((i) => {
+    const n = Number(m[i]);
+    return Number.isInteger(n) && n >= 0 && n <= 255;
+  });
+}
+
+function resolveRealIp() {
+  if (String(host.setting("useRealIp") || "") !== "true") return null;
+  const custom = String(host.setting("realIp") || "").trim();
+  if (custom && isValidIpv4(custom)) return custom;
+  if (!sessionRealIp) {
+    const prefix = REAL_IP_PREFIXES[Math.floor(Math.random() * REAL_IP_PREFIXES.length)];
+    const c = 1 + Math.floor(Math.random() * 254);
+    const d = 1 + Math.floor(Math.random() * 254);
+    sessionRealIp = `${prefix}.${c}.${d}`;
+  }
+  return sessionRealIp;
+}
 
 function ensureLyricsCacheFresh() {
   if (host.storage.get("lyricsCacheVersion") === LYRICS_CACHE_VERSION) return;
@@ -305,23 +332,32 @@ async function api(path, data = {}, { raw = false, cookie: cookieOverride = null
     deviceId: deviceIdOverride || (persist ? deviceId() : peekDeviceId()),
     channel: "netease",
     versioncode: "140",
-    buildver: String(Math.floor(Date.now() / 1000)),
+    buildver: BUILDVER,
     resolution: "1920x1080",
     requestId: `${Date.now()}_${String(Math.floor(Math.random() * 1000)).padStart(4, "0")}`,
     __csrf: requestCookie.__csrf || "",
     MUSIC_U: requestCookie.MUSIC_U || "",
   };
   const body = new URLSearchParams({ params: eapiParams(path, { ...data, header, e_r: false }) });
+  const headers = {
+    "User-Agent": UA,
+    Referer: "https://music.163.com/",
+    Cookie: encodeCookie({ ...requestCookie, ...header, NMTID: requestCookie.NMTID || "" }),
+    "Content-Type": "application/x-www-form-urlencoded",
+  };
+  // 登录/扫码接口保持直连不注入伪装 IP，避免触发鉴权风控。
+  if (!path.startsWith("/api/login/")) {
+    const fakeIp = resolveRealIp();
+    if (fakeIp) {
+      headers["X-Real-IP"] = fakeIp;
+      headers["X-Forwarded-For"] = fakeIp;
+    }
+  }
   let res, text;
   try {
     res = await fetch(BASE + path.replace(/^\/api\//, "/eapi/"), {
       method: "POST",
-      headers: {
-        "User-Agent": UA,
-        Referer: "https://music.163.com/",
-        Cookie: encodeCookie({ ...requestCookie, ...header, NMTID: requestCookie.NMTID || "" }),
-        "Content-Type": "application/x-www-form-urlencoded",
-      },
+      headers,
       body,
       signal: AbortSignal.timeout(TIMEOUT),
     });
@@ -545,6 +581,27 @@ function albumKind(a) {
   return "album";
 }
 
+// 网易云 64 位 mark 字段中的 Explicit（脏标）位为 2^20 = 1048576；用除法取位避免 JS 32 位按位运算溢出。
+function isExplicitMark(mark) {
+  const n = Number(mark);
+  return Number.isFinite(n) && n > 0 && Math.floor(n / 1048576) % 2 === 1;
+}
+
+// 仅用于 stream() 判断是否误下发 VIP 试听/口播片段（不用于 playEnded 听歌上报）。
+const TRACK_DURATION_LIMIT = 10000;
+const trackDurations = new Map();
+
+function rememberTrackDuration(id, durationMs) {
+  const ms = Number(durationMs);
+  if (!id || !Number.isFinite(ms) || ms <= 0) return;
+  const key = String(id);
+  trackDurations.delete(key);
+  trackDurations.set(key, ms);
+  while (trackDurations.size > TRACK_DURATION_LIMIT) {
+    trackDurations.delete(trackDurations.keys().next().value);
+  }
+}
+
 function albumOf(a) {
   const artists = a.artists && a.artists.length ? a.artists : a.artist ? [a.artist] : [];
   const cover = a.picUrl || a.blurPicUrl;
@@ -558,6 +615,7 @@ function albumOf(a) {
     kind: albumKind(a),
     trackCount: a.size || undefined,
     copyright: a.company ? `℗ ${a.company}` : undefined,
+    contentRating: isExplicitMark(a.mark) ? "explicit" : undefined,
     saved: typeof a.isSub === "boolean" ? a.isSub : undefined,
   };
 }
@@ -583,13 +641,28 @@ function trackOf(s, privilege) {
   const al = typeof rawAl === "string" ? { name: rawAl } : rawAl;
   const duration = s.dt ?? s.duration ?? s.songDuration ?? undefined;
   const id = String(s.id ?? s.songId);
+  rememberTrackDuration(id, duration);
   const cover = al.picUrl || al.blurPicUrl;
+  let name = String(s.name || s.songName || pc?.sn || s.fileName || pc?.fn || "");
+  if (String(host.setting("showTrackAlias") || "") === "true" && name) {
+    const aliases = [
+      ...(Array.isArray(s.tns) ? s.tns : []),
+      ...(Array.isArray(s.alia) ? s.alia : []),
+    ]
+      .map((x) => String(x || "").trim())
+      .filter(Boolean);
+    const alias = aliases[0];
+    if (alias && !name.toLowerCase().includes(alias.toLowerCase())) {
+      name = `${name} (${alias})`;
+    }
+  }
   return {
     id,
-    name: s.name || s.songName || pc?.sn || s.fileName || pc?.fn || "",
+    name,
     artists,
     album: { id: idOf(al.id), name: al.name || s.albumName || pc?.alb || "", imageUrl: img(cover), images: imagesOf(cover) },
     duration,
+    contentRating: isExplicitMark(s.mark) ? "explicit" : undefined,
     url: `https://music.163.com/song?id=${id}`,
     // st < 0：下架或没版权；pl === 0：这个账号放不了（VIP、数字专辑…），自己云盘里有的除外。
     unavailable: p ? p.st < 0 || (p.pl === 0 && !p.cs) : undefined,
@@ -690,6 +763,23 @@ export async function account() {
   me = next;
   // api() 可能已把响应里刷新的 MUSIC_U 合并回 storage.cookie；meToken 要跟随当前生效的 Cookie。
   meToken = userCookie().MUSIC_U || token;
+  // 扫码登录态每隔 7 天静默续期一次（绝不动手动粘贴的浏览器 Cookie；首次无记录时先打时间戳避免刚登录就重复续期）。
+  if (!activeCookie().manual) {
+    const rawRefresh = host.storage.get("lastTokenRefreshAt");
+    const lastRefresh = Number(rawRefresh);
+    const now = Date.now();
+    if (rawRefresh === undefined || rawRefresh === null || !Number.isFinite(lastRefresh)) {
+      host.storage.set("lastTokenRefreshAt", now);
+    } else if (now - lastRefresh >= TOKEN_REFRESH_INTERVAL) {
+      host.storage.set("lastTokenRefreshAt", now);
+      api("/api/login/token/refresh", {}, { raw: true })
+        .then(() => {
+          const refreshed = userCookie().MUSIC_U;
+          if (refreshed && me && me.id === next.id) meToken = refreshed;
+        })
+        .catch(() => {});
+    }
+  }
   return me;
 }
 
@@ -800,6 +890,7 @@ export async function signOut() {
     } catch {}
   }
   host.storage.remove("cookie");
+  host.storage.remove("lastTokenRefreshAt");
   me = null;
   meToken = "";
   resetAccountState();
@@ -808,20 +899,43 @@ export async function signOut() {
 
 export async function profile() {
   const uid = await myId();
-  const [r, lists, week] = await Promise.all([
+  const [r, lists, week, sub] = await Promise.all([
     api(`/api/v1/user/detail/${uid}`),
     rawPlaylists(uid),
     api("/api/v1/play/record", { uid, type: 1 }).catch(() => null), // 最近一周听得最多的
+    api("/api/subcount").catch(() => null),
   ]);
   const p = r.profile || {};
   const mine = playlistsOf(lists).filter((x) => x.mine);
-  const top = (week?.weekData || [])
+  const weekData = week?.weekData || [];
+  const top = weekData
     .slice(0, 20)
     .map((x) => {
       const tr = trackOf(x.song);
       return tr ? { ...tr, plays: x.playCount || 0 } : null;
     })
     .filter(Boolean);
+  const artistTotals = new Map();
+  for (const x of weekData) {
+    const plays = Number(x?.playCount || 0);
+    if (plays <= 0) continue;
+    const rawArtists = x?.song?.ar || x?.song?.artists || [];
+    for (const a of rawArtists) {
+      const aid = idOf(a?.id);
+      if (!aid || !a?.name) continue;
+      const cur = artistTotals.get(aid);
+      if (cur) cur.plays += plays;
+      else artistTotals.set(aid, { artist: artistOf(a), plays });
+    }
+  }
+  const topArtists = [...artistTotals.values()].sort((a, b) => b.plays - a.plays).slice(0, 10);
+  const stats = [
+    { label: t("Songs played"), value: r.listenSongs ?? 0, link: "songs" },
+    { label: t("Playlists"), value: mine.length, link: "playlists" },
+  ];
+  if (Number(sub?.artistCount) > 0) {
+    stats.push({ label: t("Followed artists"), value: Number(sub.artistCount), link: "artists" });
+  }
   return {
     name: p.nickname || me.name,
     imageUrl: img(p.avatarUrl, 400),
@@ -832,10 +946,8 @@ export async function profile() {
       { label: t("Following"), value: String(p.follows ?? 0) },
       { label: t("Followers"), value: String(p.followeds ?? 0) },
     ],
-    stats: [
-      { label: t("Songs played"), value: r.listenSongs ?? 0, link: "songs" },
-      { label: t("Playlists"), value: mine.length, link: "playlists" },
-    ],
+    stats,
+    topArtists: topArtists.length ? topArtists : undefined,
     topTracks: top.length ? { title: t("Most played this week"), tracks: top } : undefined,
     playlists: mine,
   };
@@ -913,15 +1025,27 @@ export async function browse({ page } = {}) {
     return { title: t("Charts"), sections };
   }
   if (page === "cloud") {
-    const uid = await myId();
-    const r = await api("/api/v1/cloud/get", { limit: 200, offset: 0 });
-    const tracks = (r.data || [])
-      .map((item) => {
-        if (item?.simpleSong) return trackOf(item.simpleSong);
+    await myId();
+    const tracks = [];
+    let offset = 0;
+    for (let p = 0; p < 10; p++) {
+      const r = await api("/api/v1/cloud/get", { limit: 200, offset });
+      const items = r.data || [];
+      for (const item of items) {
         // 云盘条目有两种历史形状：simpleSong，或直接把 songName/artist/album/songId/fileName 放在顶层。
-        return trackOf(item?.song || item);
-      })
-      .filter(Boolean);
+        const raw = item?.simpleSong || item?.song || item;
+        const tr = trackOf(raw);
+        if (!tr) continue;
+        if (!tr.added && item?.addTime) tr.added = timeOf(item.addTime);
+        if (!tr.album.imageUrl && item?.coverUrl) {
+          tr.album.imageUrl = img(item.coverUrl);
+          tr.album.images = imagesOf(item.coverUrl);
+        }
+        tracks.push(tr);
+      }
+      offset += items.length;
+      if (!r.hasMore || !items.length) break;
+    }
     return { title: t("Cloud drive"), sections: tracks.length ? [{ style: "songs", tracks }] : [] };
   }
   let cat = "全部";
@@ -1167,6 +1291,21 @@ export async function recent() {
   return (r.data?.list || []).map((x) => trackOf(x.data)).filter(Boolean);
 }
 
+// 开始播放：上报 startplay 日志（与 playEnded 配合，贴近网易云客户端双日志打卡）。
+export async function nowPlaying({ track } = {}) {
+  if (!track || track.source !== "netease" || !loggedIn()) return;
+  try {
+    await api("/api/feedback/weblog", {
+      logs: JSON.stringify([
+        {
+          action: "startplay",
+          json: { id: Number(track.id), type: "song", source: "list", sourceId: "", mainsite: 1, content: "" },
+        },
+      ]),
+    });
+  } catch {}
+}
+
 // 一次播放结束（或被跳过/停止）：按实际收听毫秒数上报，不依赖内存里的歌曲时长表。
 // 只导出 playEnded，不再导出 played，避免宿主或服务端重复计数。
 export async function playEnded({ track, startedAt, played } = {}) {
@@ -1388,7 +1527,32 @@ export async function testConnection({ settings } = {}) {
 // ── 播放 ──
 
 const LEVELS = { standard: "standard", high: "exhigh", lossless: "lossless" };
-const LOSSLESS_LEVELS = new Set(["lossless", "hires", "jyeffect", "sky", "jymaster"]);
+const LOSSLESS_LEVELS = new Set(["lossless", "hires", "jyeffect", "sky", "dolby", "jymaster"]);
+const DOWNGRADE_LADDER = ["jymaster", "dolby", "sky", "jyeffect", "hires", "lossless", "exhigh", "standard"];
+
+async function fetchStreamLevel(id, level) {
+  // 只有无损/高解析档位才用 flac；标准和高品用 mp3，避免请求到无 URL 或异常降级。
+  const encodeType = level === "standard" || level === "exhigh" ? "mp3" : "flac";
+  const params = { ids: JSON.stringify([Number(id)]), level, encodeType };
+  // 沉浸环绕声需带上官方参数 immerseType。
+  if (level === "sky") params.immerseType = "c51";
+  const r = await api("/api/song/enhance/player/url/v1", params);
+  return (r.data || [])[0] || null;
+}
+
+// 结合 Melodia 策略防漏判：除了 freeTrialInfo，也拦截无 freeTrialInfo 的 VIP 试听/口播短音频。
+function isTrialStream(d, id) {
+  if (!d) return false;
+  if (d.freeTrialInfo) return true;
+  const dur = Number(d.time || 0);
+  if (dur > 0 && dur <= 60000) {
+    const ftp = d.freeTrialPrivilege;
+    if (ftp && ftp.resConsumable === true && ftp.userConsumable === false) return true;
+    const expected = trackDurations.get(String(id)) || 0;
+    if (expected > 65000 && dur < expected - 2000 && (d.fee === 1 || d.fee === 4 || ftp?.listenType === 1)) return true;
+  }
+  return false;
+}
 
 export async function stream({ id, quality = "high" }) {
   let level = LEVELS[quality] || "exhigh";
@@ -1399,16 +1563,29 @@ export async function stream({ id, quality = "high" }) {
     // 兼容宿主直接把无损子档位当作 quality 传入；这些高解析档位同样使用 flac。
     level = quality;
   }
-  // 只有无损/高解析档位才用 flac；标准和高品用 mp3，避免请求到无 URL 或异常降级。
-  const encodeType = level === "standard" || level === "exhigh" ? "mp3" : "flac";
-  const r = await api("/api/song/enhance/player/url/v1", { ids: JSON.stringify([Number(id)]), level, encodeType });
-  const d = (r.data || [])[0];
+  let d = await fetchStreamLevel(id, level);
+  // 若所选高解析档位返回空 URL（如部分歌曲无 sky/jymaster），按阶梯自动降级重试。
+  if ((!d || !d.url) && !d?.freeTrialInfo) {
+    const startIdx = DOWNGRADE_LADDER.indexOf(level);
+    if (startIdx >= 0) {
+      for (let i = startIdx + 1; i < DOWNGRADE_LADDER.length; i++) {
+        const next = await fetchStreamLevel(id, DOWNGRADE_LADDER[i]);
+        if (next?.freeTrialInfo) {
+          d = next;
+          break;
+        }
+        if (next && next.url) {
+          d = next;
+          break;
+        }
+      }
+    }
+  }
   if (!d || !d.url) {
     throw fail("unavailable", loggedIn() ? t("This song can't be played (no copyright or VIP only)") : t("This song can't be played; try signing in"));
   }
-  // 只给了试听片段（VIP 歌、没登录或不是会员）：当作放不了，免得只响半分钟。
-  if (d.freeTrialInfo) throw fail("unavailable", t("This song is VIP only (just a preview clip is available)"));
-  return {
+  if (isTrialStream(d, id)) throw fail("unavailable", t("This song is VIP only (just a preview clip is available)"));
+  const out = {
     url: d.url.replace(/^http:/, "https:"),
     type: d.type ? String(d.type).toLowerCase() : undefined,
     quality: d.level || undefined,
@@ -1416,6 +1593,14 @@ export async function stream({ id, quality = "high" }) {
     size: d.size || undefined,
     expiresAt: Number(d.expi) > 0 ? Date.now() + Number(d.expi) * 1000 : undefined,
   };
+  // 透传网易云 ReplayGain 字段，跳过未分析时常见的默认占位值 (0, 1)。
+  const gain = Number(d.gain);
+  const peak = Number(d.peak);
+  if (Number.isFinite(gain) && Number.isFinite(peak) && peak > 0 && !(gain === 0 && peak === 1)) {
+    out.gain = gain;
+    out.peak = peak;
+  }
+  return out;
 }
 
 // 解析带时间戳的翻译 LRC（ytlrc / tlyric），得到 [{ time(ms), text }]。
@@ -1687,12 +1872,16 @@ function parseYrc(raw) {
   return lines;
 }
 
-// 按最近时间戳（容差 500ms）把翻译合并到逐字行；绝不读取 romalrc / yromalrc。
-function attachYrcTranslations(lines, ytlrc, tlyric) {
-  let entries = parseTranslationLrc(ytlrc);
-  if (!entries.length) entries = parseTranslationLrc(tlyric);
+// 按最近时间戳合并副行（优先 ≤150ms 精确对齐，无匹配时放宽到 ≤400ms，避免快歌串行）。
+function attachYrcTranslations(lines, ...sources) {
+  let entries = [];
+  for (const src of sources) {
+    entries = parseTranslationLrc(src);
+    if (entries.length) break;
+  }
   if (!entries.length) return lines;
   for (const line of lines) {
+    if (line.translation) continue;
     let best = null;
     let bestDiff = Infinity;
     for (const e of entries) {
@@ -1702,18 +1891,233 @@ function attachYrcTranslations(lines, ytlrc, tlyric) {
         best = e;
       }
     }
-    if (best && bestDiff <= 500) line.translation = best.text;
+    if (best && (bestDiff <= 150 || bestDiff <= 400)) line.translation = best.text;
   }
   return lines;
+}
+
+function decodeXmlEntities(str) {
+  return String(str || "")
+    .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => {
+      const cp = parseInt(hex, 16);
+      return Number.isFinite(cp) ? String.fromCodePoint(cp) : "";
+    })
+    .replace(/&#(\d+);/g, (_, dec) => {
+      const cp = parseInt(dec, 10);
+      return Number.isFinite(cp) ? String.fromCodePoint(cp) : "";
+    })
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&amp;/g, "&");
+}
+
+function parseTtmlTime(str) {
+  const s = String(str || "").trim();
+  if (!s) return NaN;
+  let m = /^(\d+):(\d{1,2}):(\d{1,2}(?:\.\d+)?)$/.exec(s);
+  if (m) return Math.round((Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3])) * 1000);
+  m = /^(\d+):(\d{1,2}(?:\.\d+)?)$/.exec(s);
+  if (m) return Math.round((Number(m[1]) * 60 + Number(m[2])) * 1000);
+  m = /^(\d+(?:\.\d+)?)ms$/i.exec(s);
+  if (m) return Math.round(Number(m[1]));
+  m = /^(\d+(?:\.\d+)?)s$/i.exec(s);
+  if (m) return Math.round(Number(m[1]) * 1000);
+  m = /^(\d+(?:\.\d+)?)$/.exec(s);
+  if (m) return Math.round(Number(m[1]) * 1000);
+  return NaN;
+}
+
+function xmlAttr(attrs, name) {
+  const re = new RegExp(`(?:^|\\s)${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`, "i");
+  const m = re.exec(attrs || "");
+  return m ? decodeXmlEntities(m[1] !== undefined ? m[1] : m[2]) : "";
+}
+
+// 解析开源 AMLL TTML 逐字歌词，输出与 parseYrc 完全一致的归一化 lines（100% 过 sweep.go）。
+function parseTtml(xml, preferRoman = false) {
+  if (!xml || !/<tt[\s>]/i.test(String(xml))) return [];
+  const pRe = /<p\b([^>]*)>([\s\S]*?)<\/p>/gi;
+  const spanRe = /<span\b([^>]*)>([\s\S]*?)<\/span>/gi;
+  const parsed = [];
+  let pm;
+  while ((pm = pRe.exec(String(xml)))) {
+    const pAttrs = pm[1];
+    const pStart = parseTtmlTime(xmlAttr(pAttrs, "begin"));
+    let pEnd = parseTtmlTime(xmlAttr(pAttrs, "end"));
+    const pDur = parseTtmlTime(xmlAttr(pAttrs, "dur"));
+    if (!Number.isFinite(pStart)) continue;
+    if (!Number.isFinite(pEnd)) pEnd = Number.isFinite(pDur) ? pStart + pDur : pStart;
+    const inner = pm[2];
+    const candidates = [];
+    let transText = "";
+    let romanText = "";
+    let cursor = 0;
+    let sm;
+    spanRe.lastIndex = 0;
+    let sawSpan = false;
+    while ((sm = spanRe.exec(inner))) {
+      sawSpan = true;
+      const gap = decodeXmlEntities(inner.slice(cursor, sm.index).replace(/<[^>]+>/g, ""));
+      if (gap) {
+        const cleanGap = stripZeroWidth(gap);
+        if (cleanGap) candidates.push({ start: pStart, end: pStart, text: cleanGap });
+      }
+      cursor = spanRe.lastIndex;
+      const sAttrs = sm[1];
+      const role = xmlAttr(sAttrs, "ttm:role").toLowerCase();
+      const bodyText = stripZeroWidth(decodeXmlEntities(sm[2].replace(/<[^>]+>/g, "")));
+      if (role === "x-translation") {
+        if (bodyText.trim()) transText = bodyText.trim();
+        continue;
+      }
+      if (role === "x-roman") {
+        if (bodyText.trim()) romanText = bodyText.trim();
+        continue;
+      }
+      if (!bodyText) continue;
+      const sStart = parseTtmlTime(xmlAttr(sAttrs, "begin"));
+      let sEnd = parseTtmlTime(xmlAttr(sAttrs, "end"));
+      const sDur = parseTtmlTime(xmlAttr(sAttrs, "dur"));
+      if (!Number.isFinite(sEnd) && Number.isFinite(sStart) && Number.isFinite(sDur)) sEnd = sStart + sDur;
+      if (Number.isFinite(sStart) && Number.isFinite(sEnd)) {
+        candidates.push({ start: sStart, end: sEnd, text: bodyText });
+      } else {
+        candidates.push({ start: pStart, end: pStart, text: bodyText });
+      }
+    }
+    const tail = decodeXmlEntities(inner.slice(cursor).replace(/<[^>]+>/g, ""));
+    if (tail) {
+      const cleanTail = stripZeroWidth(tail);
+      if (cleanTail) {
+        candidates.push({ start: sawSpan ? pEnd : pStart, end: pEnd, text: cleanTail });
+      }
+    }
+    if (!candidates.length) continue;
+    const secondary = preferRoman ? romanText || transText : transText || romanText;
+    parsed.push({ origin: pStart, start: pStart, end: pEnd, candidates, translation: secondary || undefined });
+  }
+  parsed.sort((a, b) => a.start - b.start || a.origin - b.origin);
+  const lines = [];
+  let prevStart = 0;
+  for (const item of parsed) {
+    if (lines.length >= MAX_YRC_LINES) break;
+    const rawStart = clampLyricTime(item.start);
+    let lineStart = Math.max(0, rawStart);
+    const rawEnd = Math.max(lineStart, clampLyricTime(item.end));
+    const merged = mergeYrcFragments(item.candidates, lineStart, rawEnd);
+    const fallbackText = item.candidates.map((w) => String(w.text ?? "")).join("");
+    const text = merged.length ? merged.map((w) => w.text).join("") : fallbackText;
+    if (!text || isBlankLyricText(text)) continue;
+    if (merged.length) {
+      let words = convergeYrcWords(merged, 0, rawEnd);
+      if (words && words.length) {
+        if (words.length === 1) {
+          lineStart = clampLyricTime(Math.max(rawStart, prevStart));
+          const lineEnd = Math.min(MAX_LYRIC_MS, Math.max(lineStart, rawEnd, words[0].end));
+          const out = { start: lineStart, end: lineEnd, text: words[0].text };
+          if (item.translation) out.translation = item.translation;
+          lines.push(out);
+          prevStart = lineStart;
+          continue;
+        }
+        lineStart = clampLyricTime(Math.max(prevStart, Math.min(rawStart, words[0].start)));
+        if (words[0].start < lineStart) words = convergeYrcWords(words, lineStart, rawEnd);
+        if (words && words.length >= 1) {
+          const lineEnd = Math.min(MAX_LYRIC_MS, Math.max(lineStart, rawEnd, words[words.length - 1].end));
+          const out = { start: lineStart, end: Math.max(lineStart, lineEnd), text: words.map((w) => w.text).join("") };
+          if (words.length >= 2 && words.length <= MAX_YRC_WORDS) {
+            out.words = words.map((w) => ({ start: w.start, end: w.end, text: w.text }));
+          }
+          if (item.translation) out.translation = item.translation;
+          lines.push(out);
+          prevStart = lineStart;
+          continue;
+        }
+      }
+    }
+    lineStart = clampLyricTime(Math.max(rawStart, prevStart));
+    const out = { start: lineStart, end: clampLyricTime(Math.max(lineStart, rawEnd)), text: text || fallbackText };
+    if (item.translation) out.translation = item.translation;
+    lines.push(out);
+    prevStart = lineStart;
+  }
+  if (utf8ByteLength(JSON.stringify(lines)) >= YRC_MAX_JSON_BYTES) {
+    return lines.map(({ words, ...rest }) => rest);
+  }
+  return lines;
+}
+
+const AMLL_MISS_LIMIT = 500;
+const amllMisses = new Set();
+
+function rememberAmllMiss(id) {
+  const key = String(id);
+  amllMisses.delete(key);
+  amllMisses.add(key);
+  while (amllMisses.size > AMLL_MISS_LIMIT) amllMisses.delete(amllMisses.values().next().value);
+}
+
+// 从开源 AMLL TTML 歌词库拉取逐字歌词：绝不携带任何网易云 Cookie 或伪造 IP 头。
+async function fetchAmllTtml(id) {
+  const key = String(id);
+  if (!key || amllMisses.has(key)) return null;
+  const urls = [
+    `https://amlldb.bikonoo.com/ncm-lyrics/${encodeURIComponent(key)}.ttml`,
+    `https://amll-ttml-db.stevexmh.net/ncm/${encodeURIComponent(key)}`,
+    `https://raw.githubusercontent.com/amll-dev/amll-ttml-db/refs/heads/main/ncm-lyrics/${encodeURIComponent(key)}.ttml`,
+  ];
+  let all404 = true;
+  for (const url of urls) {
+    try {
+      const res = await fetch(url, { method: "GET", signal: AbortSignal.timeout(4000) });
+      if (res.status === 404) continue;
+      all404 = false;
+      if (!res.ok) continue;
+      const xml = await res.text();
+      if (xml && /<tt[\s>]/i.test(xml)) return xml;
+    } catch {
+      all404 = false;
+    }
+  }
+  if (all404) rememberAmllMiss(key);
+  return null;
+}
+
+function secondaryLyricSources(r) {
+  const mode = String(host.setting("lyricTranslationMode") || "translation");
+  if (mode === "romaji") return [r.yromalrc?.lyric, r.romalrc?.lyric, r.ytlrc?.lyric, r.tlyric?.lyric];
+  if (mode === "translation_or_romaji") return [r.ytlrc?.lyric, r.tlyric?.lyric, r.yromalrc?.lyric, r.romalrc?.lyric];
+  return [r.ytlrc?.lyric, r.tlyric?.lyric];
+}
+
+function primaryTranslationString(r) {
+  const mode = String(host.setting("lyricTranslationMode") || "translation");
+  if (mode === "romaji") return r.romalrc?.lyric || r.yromalrc?.lyric || r.tlyric?.lyric || r.ytlrc?.lyric || undefined;
+  if (mode === "translation_or_romaji") return r.tlyric?.lyric || r.ytlrc?.lyric || r.romalrc?.lyric || r.yromalrc?.lyric || undefined;
+  return r.tlyric?.lyric || r.ytlrc?.lyric || undefined;
 }
 
 export async function lyrics({ id }) {
   ensureLyricsCacheFresh();
   const r = await api("/api/song/lyric/v1", { id, cp: false, tv: 0, lv: 0, rv: 0, kv: 0, yv: 0, ytv: 0, yrv: 0 });
+  if (r.nolyric === true || r.uncollected === true) {
+    return { lrc: r.lrc?.lyric || "", translation: undefined };
+  }
   const lrc = r.lrc?.lyric || "";
-  const translation = r.tlyric?.lyric || r.ytlrc?.lyric || undefined;
-  // 只有 ytlrc / tlyric 能进入 translation；yromalrc / romalrc 是罗马音，不参与。
-  let lines = attachYrcTranslations(parseYrc(r.yrc?.lyric), r.ytlrc?.lyric, r.tlyric?.lyric);
+  const translation = primaryTranslationString(r);
+  const sources = secondaryLyricSources(r);
+  let lines = attachYrcTranslations(parseYrc(r.yrc?.lyric), ...sources);
+  // 可选：当网易云没有逐字歌词时，从开源 AMLL TTML 歌词库兜底（不带任何 Cookie）。
+  if (String(host.setting("amllLyrics") || "") === "true" && !lines.some((l) => Array.isArray(l.words) && l.words.length >= 2)) {
+    const preferRoman = String(host.setting("lyricTranslationMode") || "translation") === "romaji";
+    const xml = await fetchAmllTtml(id);
+    if (xml) {
+      const ttmlLines = attachYrcTranslations(parseTtml(xml, preferRoman), ...sources);
+      if (ttmlLines.length) lines = ttmlLines;
+    }
+  }
   if (lines.length) {
     if (utf8ByteLength(JSON.stringify({ lrc, translation, lines })) >= YRC_MAX_JSON_BYTES) {
       lines = lines.map(({ words, ...rest }) => rest);
@@ -1893,9 +2297,77 @@ export async function station({ id, seed } = {}) {
   return { tracks: fresh, more: fresh.length > 0 };
 }
 
+function clampDialogText(text, maxLen) {
+  const s = String(text || "");
+  if (s.length <= maxLen) return s;
+  return `${s.slice(0, Math.max(0, maxLen - 1))}…`;
+}
+
+function formatSongWiki({ wiki, creators, albumData }) {
+  const lines = [];
+  const blocks = wiki?.data?.blocks || [];
+  const basic = blocks.find((b) => b && b.code === "SONG_PLAY_ABOUT_SONG_BASIC");
+  if (basic) {
+    for (const c of basic.creatives || []) {
+      const type = c?.creativeType;
+      if (type === "songTag") {
+        const val = (c.resources || []).map((r) => r?.uiElement?.mainTitle?.title).filter(Boolean).join(" / ");
+        if (val) lines.push(`${t("Genre")}: ${val}`);
+      } else if (type === "songBizTag") {
+        const val = (c.resources || []).map((r) => r?.uiElement?.mainTitle?.title).filter(Boolean).join(" / ");
+        if (val) lines.push(`${t("Tags")}: ${val}`);
+      } else if (type === "language") {
+        const val = c.uiElement?.textLinks?.[0]?.text || "";
+        if (val) lines.push(`${t("Language")}: ${val}`);
+      } else if (type === "bpm") {
+        const val = c.uiElement?.textLinks?.[0]?.text || "";
+        if (val) lines.push(`BPM: ${val}`);
+      } else if (type === "entertainment") {
+        const val = (c.resources || []).map((r) => r?.uiElement?.mainTitle?.title).filter(Boolean).join(" / ");
+        if (val) lines.push(`${t("Featured in")}: ${val}`);
+      } else if (type === "songAward") {
+        const items = (c.resources || []).map((r) => r?.uiElement?.mainTitle?.title).filter(Boolean).join(" / ");
+        const total = c.uiElement?.buttons?.[0]?.text || "";
+        if (items) lines.push(`${t("Awards")}: ${total ? `${items} (${total})` : items}`);
+      }
+    }
+  }
+  const memory = blocks.find((b) => b && b.code === "SONG_PLAY_ABOUT_MUSIC_MEMORY");
+  if (memory) {
+    const resources = (memory.creatives || []).flatMap((c) => c?.resources || []);
+    const first = resources.find((r) => r?.resourceType === "FIRST_LISTEN")?.resourceExt?.musicFirstListenDto;
+    const total = resources.find((r) => r?.resourceType === "TOTAL_PLAY")?.resourceExt?.musicTotalPlayDto;
+    if (first?.date) {
+      const meta = [first.date, first.season, first.period].filter(Boolean).join(" · ");
+      lines.push(`${t("First listened")}: ${meta}`);
+    }
+    if (total?.playCount > 0) {
+      lines.push(`${t("Total plays")}: ${total.playCount}${total.text ? ` (${total.text})` : ""}`);
+    }
+  }
+  const roles = (creators?.data?.songCreatorsRoleVos || [])
+    .map((role) => {
+      const names = (role?.creatorMetaVOS || []).map((m) => m?.artistName).filter(Boolean);
+      return names.length && role?.roleName ? `${role.roleName}: ${names.join("、")}` : "";
+    })
+    .filter(Boolean);
+  if (roles.length) {
+    if (lines.length) lines.push("");
+    lines.push(`${t("Credits")}:`);
+    lines.push(...roles.slice(0, 8));
+  }
+  const desc = String(albumData?.album?.description || "").trim();
+  if (desc) {
+    if (lines.length) lines.push("");
+    lines.push(`${t("Album description")}: ${desc}`);
+  }
+  return lines.join("\n").trim();
+}
+
 // 曲目右键菜单：必须同步返回，不能发网络请求。
 export function trackMenu({ track, playlist } = {}) {
   return [
+    { id: "song_wiki", title: t("Song info & wiki") },
     { id: "simi_radio", title: t("Similar songs radio") },
     { id: "intelligence", title: t("Heart Mode") },
     { id: "copy_url", title: t("Copy NetEase link") },
@@ -1903,6 +2375,24 @@ export function trackMenu({ track, playlist } = {}) {
 }
 
 export async function menuAction({ id, track, playlist } = {}) {
+  if (id === "song_wiki") {
+    const songId = track?.id;
+    if (!songId) return { toast: t("No song info available") };
+    const [wiki, creators, albumData] = await Promise.all([
+      api("/api/song/play/about/block/page", { songId: Number(songId) }).catch(() => null),
+      api("/api/song/creators", { songId: Number(songId) }).catch(() => null),
+      track?.album?.id ? api(`/api/v1/album/${track.album.id}`).catch(() => null) : null,
+    ]);
+    const text = formatSongWiki({ wiki, creators, albumData });
+    if (!text) return { toast: t("No song info available") };
+    const title = clampDialogText(track?.name || t("Song info & wiki"), 80);
+    const message = clampDialogText(text, 1000);
+    if (host.ui?.dialog) {
+      await host.ui.dialog({ title, message, confirmText: clampDialogText(t("OK"), 24), cancelText: clampDialogText(t("Close"), 24) });
+      return null;
+    }
+    return { toast: clampDialogText(message, 120) };
+  }
   if (id === "simi_radio") return { station: { id: "simi", seed: String(track?.id ?? "") } };
   if (id === "copy_url") {
     return { copy: track?.url || `https://music.163.com/song?id=${track?.id ?? ""}`, toast: t("Link copied") };
@@ -1979,12 +2469,13 @@ function clearCommentCursors(id) {
   }
 }
 
-function rememberCommentCursor(id, nextOffset, time) {
-  if (!Number.isFinite(Number(time))) return;
+function rememberCommentCursor(id, nextOffset, cursor) {
+  if (cursor === undefined || cursor === null || cursor === "") return;
+  if (typeof cursor === "number" && !Number.isFinite(cursor)) return;
   const key = `${id}:${nextOffset}`;
   // 重新插入让刚用过的游标排到队尾，超出上限时淘汰最旧的。
   commentCursors.delete(key);
-  commentCursors.set(key, time);
+  commentCursors.set(key, cursor);
   while (commentCursors.size > COMMENT_CURSOR_LIMIT) {
     const oldest = commentCursors.keys().next().value;
     commentCursors.delete(oldest);
@@ -1993,20 +2484,50 @@ function rememberCommentCursor(id, nextOffset, time) {
 
 export async function comments({ id, sort = "hot", offset = 0 }) {
   const limit = 30;
+  const cursorKey = `${id}:${sort}:${offset}`;
+  if (offset === 0) clearCommentCursors(`${id}:${sort}`);
+  const cursor = offset > 0 ? String(commentCursors.get(cursorKey) ?? commentCursors.get(`${id}:${offset}`) ?? "0") : "0";
+  // 优先走网易云新版 /api/v2/resource/comments（参考 Melodia，sortType: 2 最热 / 3 最新）；异常时回退老版 v1。
+  try {
+    const pageNo = Math.floor(offset / limit) + 1;
+    const sortType = sort === "hot" ? 2 : 3;
+    const r = await api("/api/v2/resource/comments", {
+      threadId: `R_SO_4_${id}`,
+      pageNo,
+      pageSize: limit,
+      sortType,
+      cursor,
+    });
+    if (r && r.data && Array.isArray(r.data.comments)) {
+      const raw = r.data.comments;
+      const nextCursor = r.data.cursor !== undefined && r.data.cursor !== null ? String(r.data.cursor) : "";
+      if (raw.length && nextCursor) {
+        const nextOffset = offset + raw.length;
+        rememberCommentCursor(`${id}:${sort}`, nextOffset, nextCursor);
+        if (nextOffset !== offset + limit) rememberCommentCursor(`${id}:${sort}`, offset + limit, nextCursor);
+      }
+      return {
+        comments: raw.map(commentOf),
+        total: r.data.totalCount ?? r.total,
+        more: !!r.data.hasMore,
+      };
+    }
+  } catch (e) {
+    if (e?.code === "signIn") throw e;
+  }
   if (sort === "hot") {
     const r = await api(`/api/v1/resource/hotcomments/R_SO_4_${id}`, { rid: id, limit, offset, beforeTime: 0 });
     return { comments: (r.hotComments || []).map(commentOf), total: r.total, more: !!r.hasMore };
   }
-  // 最新评论：首页传 beforeTime=0 并刷新该歌曲的游标；后续页用上一页最后一条评论的 time。
+  // 最新评论回退：首页传 beforeTime=0 并刷新该歌曲的游标；后续页用上一页最后一条评论的 time。
   if (offset === 0) clearCommentCursors(id);
-  const beforeTime = offset > 0 ? commentCursors.get(`${id}:${offset}`) ?? 0 : 0;
+  const beforeTime = offset > 0 ? Number(commentCursors.get(`${id}:${offset}`) ?? 0) || 0 : 0;
   const r = await api(`/api/v1/resource/comments/R_SO_4_${id}`, { rid: id, limit, offset, beforeTime });
   const raw = r.comments || [];
   if (raw.length) {
     const lastTime = raw[raw.length - 1].time;
     const nextOffset = offset + raw.length;
     rememberCommentCursor(id, nextOffset, lastTime);
-    // 宿主按固定页长推进 offset 时（返回条数少于 limit）也能命中同一游标。
     if (nextOffset !== offset + limit) rememberCommentCursor(id, offset + limit, lastTime);
   }
   return { comments: raw.map(commentOf), total: r.total, more: !!r.more };

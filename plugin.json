@@ -1,7 +1,7 @@
 {
   "id": "netease",
   "name": "网易云音乐",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "author": "James-Zhang2",
   "description": "网易云音乐音乐源：扫码登录，播放你的歌单、每日推荐和私人 FM。非官方插件，由 Claude Code 生成。",
   "minAppVersion": "3.0.0",
@@ -10,7 +10,10 @@
   "playback": "stream",
   "permissions": {
     "network": [
-      "interface.music.163.com"
+      "interface.music.163.com",
+      "amlldb.bikonoo.com",
+      "amll-ttml-db.stevexmh.net",
+      "raw.githubusercontent.com"
     ]
   },
   "settings": [
@@ -26,48 +29,58 @@
       "label": "无损音质档位",
       "type": "select",
       "default": "lossless",
-      "help": "选择「无损」音质时使用的档位。不同歌曲支持的档位不同，超出可用范围时由网易云返回实际可用的音质。",
+      "help": "选择「无损」音质时使用的档位。不同歌曲支持的档位不同，超出可用范围时自动逐级降级。",
       "options": [
-        {
-          "value": "lossless",
-          "label": "SQ 无损"
-        },
-        {
-          "value": "hires",
-          "label": "Hi-Res"
-        },
-        {
-          "value": "jyeffect",
-          "label": "高清臻音"
-        },
-        {
-          "value": "sky",
-          "label": "沉浸环绕声"
-        },
-        {
-          "value": "jymaster",
-          "label": "超清母带"
-        }
+        { "value": "lossless", "label": "SQ 无损" },
+        { "value": "hires", "label": "Hi-Res" },
+        { "value": "jyeffect", "label": "高清臻音" },
+        { "value": "sky", "label": "沉浸环绕声" },
+        { "value": "dolby", "label": "杜比全景声" },
+        { "value": "jymaster", "label": "超清母带" }
       ]
+    },
+    {
+      "key": "lyricTranslationMode",
+      "label": "译文与罗马音显示",
+      "type": "select",
+      "default": "translation",
+      "help": "控制逐字和逐行歌词的副行显示：默认仅显示中文翻译；听日韩歌曲时可切换为无译文用罗马音兜底或优先罗马音。",
+      "options": [
+        { "value": "translation", "label": "仅中文翻译（默认）" },
+        { "value": "translation_or_romaji", "label": "无译文时用罗马音兜底" },
+        { "value": "romaji", "label": "优先显示罗马音" }
+      ]
+    },
+    {
+      "key": "amllLyrics",
+      "label": "启用 AMLL 逐字歌词兜底",
+      "type": "boolean",
+      "help": "网易云没有逐字歌词时，从开源 AMLL TTML 歌词库按歌曲 ID 补全逐字时间轴（不发送任何网易云 Cookie）。"
+    },
+    {
+      "key": "showTrackAlias",
+      "label": "歌名显示别名/出处",
+      "type": "boolean",
+      "help": "把影视出处、Live 或译名等副标题拼到歌名后面，便于区分同名不同版本。"
+    },
+    {
+      "key": "useRealIp",
+      "label": "国内 IP 伪装（海外/代理环境）",
+      "type": "boolean",
+      "help": "海外或挂全局代理时为业务接口附加国内 X-Real-IP / X-Forwarded-For，减少无版权与 -460 风控（扫码登录始终直连）。"
+    },
+    {
+      "key": "realIp",
+      "label": "自定义国内 IP（可选）",
+      "type": "text",
+      "help": "开启国内 IP 伪装后生效；留空则本次会话自动随机锁定一个国内 IPv4 地址。"
     }
   ],
   "navigation": [
-    {
-      "builtin": "home"
-    },
-    {
-      "builtin": "liked"
-    },
-    {
-      "builtin": "savedAlbums"
-    },
-    {
-      "title": "排行榜",
-      "page": "charts"
-    },
-    {
-      "title": "音乐云盘",
-      "page": "cloud"
-    }
+    { "builtin": "home" },
+    { "builtin": "liked" },
+    { "builtin": "savedAlbums" },
+    { "title": "排行榜", "page": "charts" },
+    { "title": "音乐云盘", "page": "cloud" }
   ]
 }
